@@ -1,238 +1,114 @@
-# RetailFlow Event Intelligence Platform
+# RetailFlow
 
-RetailFlow Event Intelligence Platform is a Spring Boot backend system for ingesting operational events, maintaining current entity state, exposing query APIs, and supporting offline reconciliation of event audit data.
+RetailFlow is a Java 21 and Spring Boot service that tracks how retail entities change over time. A store can report that an item is back in stock, and another service can look up its current status, review its history, or subscribe to state changes through Kafka.
 
-The platform is designed around event-driven backend patterns: idempotent processing, auditability, cached reads, dead-letter handling, GraphQL/REST query access, Kubernetes deployment manifests, and Apache Spark-based offline reconciliation.
+## How an event moves through RetailFlow
 
-## Features
+```mermaid
+flowchart TD
+    API["POST /events"] --> Ingest["Event ingestion"]
+    Consumer["Kafka consumer · business-events"] --> Ingest
+    Ingest --> Process["Check event ID and apply change"]
+    Process --> DB[("PostgreSQL · state, audit, processed IDs")]
+    Ingest -->|PROCESSED only| Output["Kafka · business-state-changed"]
+    Consumer -.->|Listener failure| DLT["Kafka · business-events-dead-letter"]
+```
 
-- Event ingestion API for operational state changes
-- Idempotent event processing to prevent duplicate updates
-- Current-state read model for fast entity lookups
-- Event audit history for traceability and debugging
-- REST APIs for ingestion, current state, and history
-- GraphQL query support for entity state reads
-- Kafka producer/consumer configuration
-- Dead-letter handling for failed event processing
-- Redis caching for hot current-state reads
-- PostgreSQL persistence using Spring Data JPA
-- Spring Boot Actuator health and metrics endpoints
-- Docker Compose setup for local infrastructure
-- Kubernetes manifests for deployment, service discovery, probes, and autoscaling
-- Apache Spark offline reconciliation job for audit analysis
+Both entry points call the same [ingestion service](src/main/java/com/retailflow/event_intelligence/service/BusinessEventIngestionService.java). Two identifiers serve different purposes.
 
-## Tech Stack
+- **`entityId`** identifies the item across updates. It also serves as the Kafka key for outgoing state changes.
+- **`eventId`** identifies one change. When the service recognizes a previously processed ID, it returns `DUPLICATE_IGNORED` and skips the state update, audit insert, and Kafka publication.
 
-- Java 21
-- Spring Boot
-- Spring Web
-- Spring Data JPA
-- Spring Kafka
-- Spring Cache
-- Spring Data Redis
-- Spring GraphQL
-- Spring Boot Actuator
-- PostgreSQL
-- Redis
-- Kafka
-- Docker Compose
-- Kubernetes
-- Apache Spark / PySpark
-- Maven
-- JUnit
+For a new event, the [processing service](src/main/java/com/retailflow/event_intelligence/service/EventProcessingService.java) saves the current state, audit entry, and processed ID in one PostgreSQL transaction. After that transaction commits, the ingestion service calls the Kafka publisher.
 
-## Architecture Overview
+## Run locally
 
-```text
-Client / Producer
-      |
-      v
-Spring Boot API
-      |
-      +--> Event Processing Service
-      |       |
-      |       +--> Idempotency Check
-      |       +--> Current State Update
-      |       +--> Audit Record Write
-      |
-      +--> Kafka Publisher / Consumer
-      |
-      +--> REST APIs
-      |
-      +--> GraphQL Query
-      |
-      +--> Redis Cache
-      |
-      v
-PostgreSQL
-Offline reconciliation runs separately through Spark:
+Install JDK 21, Maven, Docker with Compose, and curl. Run the following commands from the repository root. The application runs on the host and uses [Docker Compose](docker-compose.yml) for its dependencies.
 
-Event Audit Data
-      |
-      v
-Apache Spark Reconciliation Job
-      |
-      +--> Duplicate Event Report
-      +--> Source-System Volume Report
-      +--> High-Change Entity Report
-      +--> Latest State From Audit Report
-Project Structure
-src/main/java/com/retailflow/event_intelligence/
-  api/                 REST controllers and API models
-  config/              Kafka and application configuration
-  domain/              JPA entities
-  graphql/             GraphQL controller
-  kafka/               Kafka consumer, publisher, and event models
-  repository/          Spring Data repositories
-  service/             Business logic and query services
-
-src/main/resources/
-  application.yml      Application configuration
-  graphql/             GraphQL schema files
-
-k8s/
-  configmap.yaml       Kubernetes ConfigMap
-  secret.yaml          Kubernetes Secret placeholder
-  deployment.yaml      Kubernetes Deployment
-  service.yaml         Kubernetes Service
-  hpa.yaml             HorizontalPodAutoscaler
-
-spark-jobs/
-  reconciliation_job.py
-  sample-data/
-    event-audit.jsonl
-Prerequisites
-Install:
-
-Java 21
-Maven
-Docker
-Docker Compose
-Kubernetes through Docker Desktop, Minikube, or Kind
-Apache Spark, optional for running the Spark job locally
-Local Infrastructure
-Start local dependencies:
-
+```bash
 docker compose up -d postgres redis zookeeper kafka
-This starts:
+docker compose ps
+```
 
-PostgreSQL
-Redis
-Zookeeper
-Kafka
-Run The Application
-Build the project:
+Once PostgreSQL is healthy and Kafka is ready, start the application.
 
-mvn clean package
-Run the application:
-
+```bash
 mvn spring-boot:run
-The application runs on:
+```
 
-http://localhost:8080
-Health Checks
-curl http://localhost:8080/actuator/health
-Readiness:
+In a second terminal, check the service.
 
-curl http://localhost:8080/actuator/health/readiness
-Liveness:
+```bash
+curl -sS http://localhost:8080/actuator/health
+```
 
-curl http://localhost:8080/actuator/health/liveness
-REST API Examples
-Create Event
-curl -X POST http://localhost:8080/events \
-  -H "Content-Type: application/json" \
+The [local configuration](src/main/resources/application.yml) uses port `8080` for HTTP, `5432` for PostgreSQL, `6379` for Redis, and `9092` for Kafka. Actuator also exposes `/actuator/metrics` and `/actuator/prometheus`.
+
+## Try a restock event
+
+Send a status change for item `item-1001`.
+
+```bash
+curl -i -X POST http://localhost:8080/events \
+  -H 'Content-Type: application/json' \
   -d '{
-    "eventId": "evt-1001",
+    "eventId": "evt-restock-001",
     "entityId": "item-1001",
     "entityType": "ITEM",
-    "eventType": "STATE_CHANGED",
+    "eventType": "STATUS_CHANGED",
     "sourceSystem": "STORE_APP",
-    "status": "AVAILABLE"
+    "previousStatus": "OUT_OF_STOCK",
+    "newStatus": "AVAILABLE",
+    "occurredAt": "2026-05-19T10:00:00Z"
   }'
-Get Current Entity State
-curl http://localhost:8080/entities/item-1001/state
-Get Entity Event History
-curl http://localhost:8080/entities/item-1001/history
-GraphQL
-GraphQL endpoint:
+```
 
-http://localhost:8080/graphql
-Example query:
+The first submission of this event ID returns HTTP `202 Accepted` with the following body.
 
-query {
-  entityState(entityId: "item-1001") {
-    entityId
-    entityType
-    currentStatus
-    lastEventId
-    lastSourceSystem
-  }
+```json
+{
+  "eventId": "evt-restock-001",
+  "entityId": "item-1001",
+  "processingStatus": "PROCESSED",
+  "currentStatus": "AVAILABLE"
 }
-If GraphiQL is enabled, it is available at:
+```
 
-http://localhost:8080/graphiql
-Kubernetes
-The k8s/ folder contains deployment manifests for running the Spring Boot service in Kubernetes.
+**Run the same POST again.** The response still has HTTP status `202`, but `processingStatus` changes to `DUPLICATE_IGNORED`. Check the state and audit history below. In this sequential example, the history contains one entry for `evt-restock-001` after both requests.
 
-Included resources:
+```bash
+curl -sS http://localhost:8080/entities/item-1001/state
+curl -sS http://localhost:8080/entities/item-1001/events
+```
 
-Deployment
-Service
-ConfigMap
-Secret placeholder
-Readiness probe
-Liveness probe
-HorizontalPodAutoscaler
-Build the application JAR:
+To record another change for the same item, keep the `entityId` and supply a new `eventId`. The [request model](src/main/java/com/retailflow/event_intelligence/api/BusinessEventRequest.java) defines the required fields and validation rules.
 
-mvn clean package
-Build the Docker image:
+## Query current state with GraphQL
 
-docker build -t retailflow-event-intelligence:0.1.0 .
-Apply Kubernetes manifests:
+```bash
+curl -sS http://localhost:8080/graphql \
+  -H 'Content-Type: application/json' \
+  -d '{"query":"{ entityState(entityId: \"item-1001\") { currentStatus lastEventId lastSourceSystem } }"}'
+```
 
-kubectl apply -f k8s/configmap.yaml
-kubectl apply -f k8s/secret.yaml
-kubectl apply -f k8s/deployment.yaml
-kubectl apply -f k8s/service.yaml
-kubectl apply -f k8s/hpa.yaml
-Check resources:
+The [GraphQL resolver](src/main/java/com/retailflow/event_intelligence/graphql/EntityStateGraphQLController.java) reads directly from PostgreSQL. The [REST query service](src/main/java/com/retailflow/event_intelligence/service/EntityQueryService.java) caches current state in Redis for up to five minutes. Event processing evicts the item's cache entry. History reads go directly to PostgreSQL, ordered by `occurredAt` descending.
 
-kubectl get pods
-kubectl get svc
-kubectl get hpa
-View logs:
+## Processing guarantees and limits
 
-kubectl logs deployment/retailflow-event-intelligence
-Test through the Kubernetes service:
+- **Concurrent duplicates.** Checking an event ID and recording it are separate operations. Two simultaneous requests can both pass the initial check.
+- **Event ordering.** Updates apply in processing order. A late event can overwrite the current state even when its `occurredAt` timestamp is older.
+- **Kafka delivery.** A failure between database commit and Kafka publication can leave a saved change without a notification. The [consumer error handler](src/main/java/com/retailflow/event_intelligence/config/KafkaConfig.java) routes listener failures to the dead-letter topic with zero retries. It handles the incoming consumer path only.
 
-curl http://localhost:30080/actuator/health
-Apache Spark Reconciliation
-The spark-jobs/ folder contains an offline reconciliation job for event audit data.
+## Tests and cleanup
 
-The job answers:
-
-Were duplicate events received?
-Which source system produced unusual volume?
-Which entities changed status too many times?
-What is the latest state according to audit history?
-Run the Spark job:
-
-spark-submit spark-jobs/reconciliation_job.py \
-  --events spark-jobs/sample-data/event-audit.jsonl \
-  --output spark-jobs/out/reconciliation
-Output folders:
-
-spark-jobs/out/reconciliation/duplicate-events
-spark-jobs/out/reconciliation/source-system-volume
-spark-jobs/out/reconciliation/high-change-entities
-spark-jobs/out/reconciliation/latest-state-from-audit
-Testing
-Run tests:
-
+```bash
 mvn test
-Notes
-For local development, Docker Compose is used for infrastructure dependencies. In a deployed environment, Kafka, PostgreSQL, and Redis can be provided as managed or separately provisioned services.
+```
 
-Kubernetes manifests in this repository focus on deploying the Spring Boot application service. The Spark reconciliation job is designed as a separate offline batch process.
+The [JUnit and Mockito tests](src/test/java/com/retailflow/event_intelligence/kafka) cover consumer delegation, publication after a `PROCESSED` result, and suppression of publication after a `DUPLICATE_IGNORED` result. They use mocks and can run without the Docker services.
+
+Stop the application with Ctrl+C, then stop the local dependencies.
+
+```bash
+docker compose stop kafka zookeeper redis postgres
+```
